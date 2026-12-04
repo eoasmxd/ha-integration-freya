@@ -111,6 +111,10 @@
                     "name": "语言",
                     "description": "期望回复的语言代码（可选，如 zh、en，默认跟随系统语言）。"
                 },
+                "isolated_workspace": {
+                    "name": "独立临时工作区",
+                    "description": "为本次单轮对话使用用完即焚的独立临时工作区（需 Freya >= 1.0.7，传入会话 ID 时自动忽略）。"
+                },
                 "plain_text_output": {
                     "name": "纯文本输出",
                     "description": "是否清洗 Markdown 与格式控制符为纯文本（适合 TTS 语音播报）。"

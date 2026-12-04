@@ -20,6 +20,7 @@ from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .api import (
+    MIN_TEMP_WORKSPACE_VERSION,
     FreyaApiClient,
     FreyaApiClientAuthenticationError,
     FreyaApiClientCommunicationError,
@@ -49,6 +50,8 @@ TTS_PLATFORMS: list[Platform] = [
     Platform.TTS,
 ]
 
+ISOLATED_WORKSPACE_TTL_MS = 30 * 60 * 1000
+
 
 def _is_addon_deployment(entry: FreyaConfigEntry) -> bool:
     """Check if Freya is deployed as a Home Assistant Add-on.
@@ -61,6 +64,7 @@ async def _async_resolve_attachments(
     hass: HomeAssistant,
     entry: FreyaConfigEntry,
     raw_attachments: str | list[str],
+    workspace_id: str | None = None,
 ) -> list[dict[str, str]]:
     """Resolve attachment items into Freya attachments."""
     items: list[str] = []
@@ -92,16 +96,16 @@ async def _async_resolve_attachments(
             continue
 
         item_path = item
+        ws_file: Path | None = None
 
         if is_addon and not os.path.isabs(item_path):
             ws_candidate = await asyncio.to_thread((workspace_dir / item_path).resolve)
             if ws_candidate.is_relative_to(resolved_workspace) and await asyncio.to_thread(ws_candidate.is_file):
-                resolved.append({"path": str(ws_candidate.relative_to(resolved_workspace)).replace("\\", "/")})
-                continue
+                ws_file = ws_candidate
 
         local_path = Path(item_path if os.path.isabs(item_path) else hass.config.path(item_path))
 
-        if is_addon:
+        if ws_file is None and is_addon:
             resolved_local = await asyncio.to_thread(local_path.resolve)
             if resolved_local.is_relative_to(resolved_workspace):
                 if not await asyncio.to_thread(resolved_local.is_file):
@@ -112,46 +116,54 @@ async def _async_resolve_attachments(
                         translation_key="attachment_not_found",
                         translation_placeholders={"path": item_path},
                     )
-                resolved.append({"path": str(resolved_local.relative_to(resolved_workspace)).replace("\\", "/")})
+                ws_file = resolved_local
+
+        if ws_file is not None:
+            if workspace_id is None:
+                resolved.append({"path": str(ws_file.relative_to(resolved_workspace)).replace("\\", "/")})
+                continue
+            upload_source = ws_file
+        else:
+            if not await hass.async_add_executor_job(hass.config.is_allowed_path, str(local_path)):
+                LOGGER.warning("Attachment file path is not allowed: %s", item_path)
+                raise HomeAssistantError(
+                    f"Attachment file path is not allowed: {item_path}",
+                    translation_domain=DOMAIN,
+                    translation_key="attachment_not_allowed",
+                    translation_placeholders={"path": item_path},
+                )
+
+            if not await asyncio.to_thread(local_path.is_file):
+                LOGGER.warning("Attachment file does not exist: %s", item_path)
+                raise HomeAssistantError(
+                    f"Attachment file not found: {item_path}",
+                    translation_domain=DOMAIN,
+                    translation_key="attachment_not_found",
+                    translation_placeholders={"path": item_path},
+                )
+
+            if workspace_id is None and is_addon:
+                safe_name = f"{int(time.time() * 1000)}-{uuid.uuid4().hex[:6]}-{local_path.name}"
+                target_cache_dir = workspace_dir / "cache" / "ha"
+                await asyncio.to_thread(target_cache_dir.mkdir, parents=True, exist_ok=True)
+                target_file = target_cache_dir / safe_name
+                await asyncio.to_thread(shutil.copy2, str(local_path), str(target_file))
+                resolved.append({"path": f"cache/ha/{safe_name}"})
                 continue
 
-        if not await hass.async_add_executor_job(hass.config.is_allowed_path, str(local_path)):
-            LOGGER.warning("Attachment file path is not allowed: %s", item_path)
-            raise HomeAssistantError(
-                f"Attachment file path is not allowed: {item_path}",
-                translation_domain=DOMAIN,
-                translation_key="attachment_not_allowed",
-                translation_placeholders={"path": item_path},
-            )
+            upload_source = local_path
 
-        if not await asyncio.to_thread(local_path.is_file):
-            LOGGER.warning("Attachment file does not exist: %s", item_path)
+        try:
+            upload_res = await client.async_upload_file(str(upload_source), workspace_id=workspace_id)
+        except FreyaApiClientError as err:
             raise HomeAssistantError(
-                f"Attachment file not found: {item_path}",
+                f"Failed to upload attachment {item_path}: {err}",
                 translation_domain=DOMAIN,
-                translation_key="attachment_not_found",
+                translation_key="attachment_upload_failed",
                 translation_placeholders={"path": item_path},
-            )
-
-        if is_addon:
-            safe_name = f"{int(time.time() * 1000)}-{uuid.uuid4().hex[:6]}-{local_path.name}"
-            target_cache_dir = workspace_dir / "cache" / "ha"
-            await asyncio.to_thread(target_cache_dir.mkdir, parents=True, exist_ok=True)
-            target_file = target_cache_dir / safe_name
-            await asyncio.to_thread(shutil.copy2, str(local_path), str(target_file))
-            resolved.append({"path": f"cache/ha/{safe_name}"})
-        else:
-            try:
-                upload_res = await client.async_upload_file(str(local_path))
-            except FreyaApiClientError as err:
-                raise HomeAssistantError(
-                    f"Failed to upload attachment {item_path}: {err}",
-                    translation_domain=DOMAIN,
-                    translation_key="attachment_upload_failed",
-                    translation_placeholders={"path": item_path},
-                ) from err
-            if remote_path := upload_res.get("path"):
-                resolved.append({"path": remote_path})
+            ) from err
+        if remote_path := upload_res.get("path"):
+            resolved.append({"path": remote_path})
 
     return resolved
 
@@ -196,12 +208,22 @@ async def async_setup_entry(
         """Handle chat service call.
         处理对话服务调用。
         """
-        payload = {
+        client = entry.runtime_data.client
+        payload: dict[str, Any] = {
             "content": call.data["content"],
             "language": call.data.get("language", hass.config.language),
         }
-        if session_id := call.data.get("session_id"):
+        session_id = call.data.get("session_id")
+        if session_id:
             payload["sessionId"] = session_id
+
+        isolated_workspace = bool(call.data.get("isolated_workspace", False))
+        if isolated_workspace and session_id:
+            LOGGER.warning(
+                "isolated_workspace is ignored when session_id is provided; falling back to default workspace"
+            )
+            isolated_workspace = False
+
         if toolboxes := call.data.get("toolboxes"):
             if isinstance(toolboxes, str):
                 toolbox_list = [t.strip() for t in toolboxes.replace("，", ",").split(",") if t.strip()]
@@ -214,13 +236,36 @@ async def async_setup_entry(
         if skill_id := call.data.get("skill_id"):
             payload["skillId"] = skill_id
 
-        if attachments := call.data.get("attachments"):
-            resolved = await _async_resolve_attachments(hass, entry, attachments)
-            if resolved:
-                payload["attachments"] = resolved
-
+        workspace_id: str | None = None
         try:
-            chat_response = await entry.runtime_data.client.async_send_message(payload)
+            if isolated_workspace:
+                if await client.async_supports_temp_workspace():
+                    workspace_info = await client.async_create_workspace(
+                        disable_src=True,
+                        disable_doc=True,
+                        auto_cleanup="on_session_complete",
+                        ttl_ms=ISOLATED_WORKSPACE_TTL_MS,
+                    )
+                    workspace_id = workspace_info["workspaceId"]
+                    payload["workspaceId"] = workspace_id
+                else:
+                    LOGGER.warning(
+                        "Freya server version (%s) is below minimum %s for isolated_workspace; falling back to default workspace",
+                        client.server_version or "unknown",
+                        MIN_TEMP_WORKSPACE_VERSION,
+                    )
+
+            if attachments := call.data.get("attachments"):
+                resolved = await _async_resolve_attachments(
+                    hass,
+                    entry,
+                    attachments,
+                    workspace_id=workspace_id,
+                )
+                if resolved:
+                    payload["attachments"] = resolved
+
+            chat_response = await client.async_send_message(payload)
         except FreyaApiClientAuthenticationError as err:
             raise HomeAssistantError(
                 str(err),
@@ -271,6 +316,7 @@ async def async_setup_entry(
                     vol.Optional("toolboxes"): vol.Any(cv.string, [cv.string]),
                     vol.Optional("skill_id"): cv.string,
                     vol.Optional("language"): cv.string,
+                    vol.Optional("isolated_workspace", default=False): cv.boolean,
                     vol.Optional("plain_text_output", default=False): cv.boolean,
                 }
             ),

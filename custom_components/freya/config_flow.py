@@ -62,9 +62,7 @@ async def _async_find_freya_addon(hass: HomeAssistant) -> dict[str, Any] | None:
             if not isinstance(app, dict):
                 continue
             slug = app.get("slug", "")
-            is_stable = slug == "freya" or slug.endswith("_freya")
-            is_edge = slug == "freya_edge" or slug.endswith("_freya_edge")
-            if is_stable or is_edge:
+            if slug == "freya" or slug.endswith("_freya"):
                 state = str(app.get("state", "unknown")).lower()
                 candidates.append(
                     {
@@ -76,12 +74,11 @@ async def _async_find_freya_addon(hass: HomeAssistant) -> dict[str, Any] | None:
                             "hostname": slug.replace("_", "-"),
                         },
                         "is_started": state == "started",
-                        "is_stable": is_stable,
                     }
                 )
 
         if candidates:
-            candidates.sort(key=lambda x: (x["is_started"], x["is_stable"]), reverse=True)
+            candidates.sort(key=lambda x: x["is_started"], reverse=True)
             return candidates[0]["info"]
 
     except Exception as err:
