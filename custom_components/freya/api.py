@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from .data import FreyaChatResponse
 
 import aiohttp
+from awesomeversion import AwesomeVersion
 from yarl import URL
 
 LOGGER = logging.getLogger(__name__)
@@ -24,6 +25,7 @@ LOGGER = logging.getLogger(__name__)
 CLIENT_ID_PREFIX = "homeassistant"
 CHANNEL_TYPE = "homeassistant"
 SUPPORTED_SERVER_MAJOR_VERSION = 1
+MIN_TEMP_WORKSPACE_VERSION = "1.0.7"
 
 
 class FreyaApiClientError(Exception):
@@ -82,6 +84,7 @@ class FreyaApiClient:
         self._session = session
         self._password = password
         self._token: str | None = None
+        self._server_version: str | None = None
         self._client_id = f"{CLIENT_ID_PREFIX}:{uuid.uuid4().hex[:8]}"
         self._on_auth_failed = on_auth_failed
 
@@ -99,6 +102,13 @@ class FreyaApiClient:
         返回 HTTP/HTTPS 基础地址。
         """
         return self._http_url
+
+    @property
+    def server_version(self) -> str | None:
+        """Return the negotiated Freya server version.
+        返回当前握手获取的 Freya 服务端版本号。
+        """
+        return self._server_version
 
     def _build_ws_url(self) -> str:
         """Build the complete WebSocket URL with query parameters.
@@ -121,17 +131,20 @@ class FreyaApiClient:
             headers["Authorization"] = f"Bearer {self._token}"
         return headers
 
-    def _validate_server_version(self, version_str: Any) -> None:
+    def _validate_server_version(self, version_str: Any) -> str:
         """Validate server major version without fallback.
         强校验服务端大版本，不匹配直接中断，不做任何回落处理。
         """
         if not isinstance(version_str, str) or not version_str.strip():
             raise FreyaApiClientIncompatibleVersionError("Missing version from Freya server")
-        major = version_str.strip().split(".")[0]
+        normalized = version_str.strip()
+        major = normalized.split(".")[0]
         if not major.isdigit() or int(major) != SUPPORTED_SERVER_MAJOR_VERSION:
             raise FreyaApiClientIncompatibleVersionError(
                 f"Incompatible Freya version '{version_str}', expected major version {SUPPORTED_SERVER_MAJOR_VERSION}"
             )
+        self._server_version = normalized
+        return normalized
 
     async def async_login(self) -> None:
         """Authenticate with Freya and acquire a session token.
@@ -153,7 +166,11 @@ class FreyaApiClient:
         except aiohttp.ClientError as err:
             raise FreyaApiClientCommunicationError(f"Request to login failed: {err}") from err
 
-    async def async_upload_file(self, file_path: str) -> dict[str, Any]:
+    async def async_upload_file(
+        self,
+        file_path: str,
+        workspace_id: str | None = None,
+    ) -> dict[str, Any]:
         """Upload a local file to Freya via HTTP /ws/upload.
         通过 HTTP /ws/upload 将本地文件上传至 Freya 工作区缓存。
         """
@@ -168,6 +185,8 @@ class FreyaApiClient:
         headers = self._get_auth_headers()
         headers["Content-Type"] = "application/octet-stream"
         headers["X-File-Name"] = quote(filename)
+        if workspace_id:
+            headers["X-Workspace-Id"] = workspace_id
 
         try:
             async with self._session.post(upload_url, data=data, headers=headers) as resp:
@@ -271,6 +290,7 @@ class FreyaApiClient:
                 LOGGER.debug("Freya WebSocket connection exception: %s", err)
             finally:
                 self._ws = None
+                self._server_version = None
                 self._connected_event.clear()
                 for future in self._pending_futures.values():
                     if not future.done():
@@ -371,9 +391,9 @@ class FreyaApiClient:
             LOGGER.debug("Freya connection validation failed: %s", err)
             raise FreyaApiClientCommunicationError(err) from err
 
-    async def async_send_message(self, data: Any) -> FreyaChatResponse:
-        """Send a message to Freya and await the final reply text.
-        发送消息至 Freya 并等待最终回复文本。
+    async def async_ensure_connected(self) -> None:
+        """Ensure the WebSocket connection and handshake are ready.
+        确保 WebSocket 长连接已建立并完成握手。
         """
         if self._ws is None or self._ws.closed:
             self._closed = False
@@ -408,6 +428,82 @@ class FreyaApiClient:
                 if not done:
                     raise FreyaApiClientCommunicationError("Timed out waiting for Freya connection")
                 raise FreyaApiClientCommunicationError("Freya service is not connected")
+
+    async def async_supports_temp_workspace(self) -> bool:
+        """Check whether the connected Freya server supports temporary workspaces.
+        检查已连接的 Freya 服务端版本是否支持临时工作区功能。
+        """
+        await self.async_ensure_connected()
+        server_version = self._server_version
+        if not server_version:
+            raise FreyaApiClientCommunicationError("Freya service is not connected")
+
+        try:
+            return AwesomeVersion(server_version) >= AwesomeVersion(MIN_TEMP_WORKSPACE_VERSION)
+        except Exception:
+            return False
+
+    async def async_create_workspace(
+        self,
+        *,
+        disable_src: bool = True,
+        disable_doc: bool = True,
+        auto_cleanup: str = "on_session_complete",
+        ttl_ms: int | None = None,
+    ) -> dict[str, Any]:
+        """Create a temporary workspace on Freya via HTTP /ws/workspace.
+        通过 HTTP /ws/workspace 在 Freya 服务端创建临时工作区。
+        """
+        workspace_url = f"{self.http_url}/ws/workspace"
+        payload: dict[str, Any] = {
+            "disableSrc": disable_src,
+            "disableDoc": disable_doc,
+            "autoCleanup": auto_cleanup,
+        }
+        if ttl_ms is not None:
+            payload["ttlMs"] = ttl_ms
+
+        if self._password and not self._token:
+            await self.async_login()
+
+        try:
+            async with asyncio.timeout(10):
+                async with self._session.post(
+                    workspace_url,
+                    json=payload,
+                    headers=self._get_auth_headers(),
+                ) as resp:
+                    if resp.status in (401, 403):
+                        self._token = None
+                        raise FreyaApiClientAuthenticationError("Token expired during workspace creation")
+                    if resp.status != 200:
+                        err_text = await resp.text()
+                        raise FreyaApiClientCommunicationError(
+                            f"Create workspace failed with status {resp.status}: {err_text}"
+                        )
+                    json_res = await resp.json()
+                    data = json_res.get("data") if isinstance(json_res, dict) else None
+                    if (
+                        not isinstance(data, dict)
+                        or not isinstance(data.get("workspaceId"), str)
+                        or not data["workspaceId"].strip()
+                    ):
+                        raise FreyaApiClientCommunicationError("Invalid workspace creation response from Freya")
+                    return data
+        except TimeoutError as err:
+            raise FreyaApiClientCommunicationError(
+                "Timed out creating temporary workspace in Freya"
+            ) from err
+        except (aiohttp.ClientError, ValueError) as err:
+            raise FreyaApiClientCommunicationError(
+                f"Failed to create temporary workspace in Freya: {err}"
+            ) from err
+
+    async def async_send_message(self, data: Any) -> FreyaChatResponse:
+        """Send a message to Freya and await the final reply text.
+        发送消息至 Freya 并等待最终回复文本。
+        """
+        await self.async_ensure_connected()
 
         if isinstance(data, dict):
             payload_data = dict(data)

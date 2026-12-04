@@ -111,6 +111,10 @@
                     "name": "Language",
                     "description": "Expected language code for the response (optional, defaults to system language)."
                 },
+                "isolated_workspace": {
+                    "name": "Isolated Workspace",
+                    "description": "Use an auto-cleaned temporary workspace for this single-turn call (requires Freya >= 1.0.7; ignored if Session ID is set)."
+                },
                 "plain_text_output": {
                     "name": "Plain Text Output",
                     "description": "Whether to clean markdown and control characters to plain text (suitable for TTS)."
