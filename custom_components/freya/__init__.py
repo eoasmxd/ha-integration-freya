@@ -50,7 +50,7 @@ TTS_PLATFORMS: list[Platform] = [
     Platform.TTS,
 ]
 
-ISOLATED_WORKSPACE_TTL_MS = 30 * 60 * 1000
+TEMP_WORKSPACE_TTL_MS = 30 * 60 * 1000
 
 
 def _is_addon_deployment(entry: FreyaConfigEntry) -> bool:
@@ -217,12 +217,12 @@ async def async_setup_entry(
         if session_id:
             payload["sessionId"] = session_id
 
-        isolated_workspace = bool(call.data.get("isolated_workspace", False))
-        if isolated_workspace and session_id:
+        use_temp_workspace = bool(call.data.get("isolated_workspace", False))
+        if use_temp_workspace and session_id:
             LOGGER.warning(
                 "isolated_workspace is ignored when session_id is provided; falling back to default workspace"
             )
-            isolated_workspace = False
+            use_temp_workspace = False
 
         if toolboxes := call.data.get("toolboxes"):
             if isinstance(toolboxes, str):
@@ -238,13 +238,13 @@ async def async_setup_entry(
 
         workspace_id: str | None = None
         try:
-            if isolated_workspace:
+            if use_temp_workspace:
                 if await client.async_supports_temp_workspace():
                     workspace_info = await client.async_create_workspace(
                         disable_src=True,
                         disable_doc=True,
                         auto_cleanup="on_session_complete",
-                        ttl_ms=ISOLATED_WORKSPACE_TTL_MS,
+                        ttl_ms=TEMP_WORKSPACE_TTL_MS,
                     )
                     workspace_id = workspace_info["workspaceId"]
                     payload["workspaceId"] = workspace_id
