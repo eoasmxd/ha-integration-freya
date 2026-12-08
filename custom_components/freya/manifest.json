@@ -5,6 +5,10 @@
     "hassio",
     "tts"
   ],
+  "categories": [
+    "ai_voice.ai_models",
+    "ai_voice.voice_assistants"
+  ],
   "codeowners": [
     "@eoasmxd"
   ],
